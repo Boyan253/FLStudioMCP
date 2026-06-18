@@ -200,53 +200,119 @@ def _safe(fn, *a, **kw):
 # Server thread
 # ----------------------------------------------------------------------------
 
-def _serve_client(client):
-    _known_clients.add(client)
-    try:
-        while True:
-            try:
-                req = _read_frame(client)
-            except (ConnectionError, OSError):
-                return
-            except Exception as e:
-                try:
-                    err = {"id": 0, "ok": False, "error": "frame_error: %s" % e}
-                    client.sendall(_pack_frame(err))
-                except Exception:
-                    return
-                return
-            # hand off to the FL main thread via queue
-            _inbox.put((client, req))
-    finally:
-        _known_clients.discard(client)
-        try:
-            client.close()
-        except Exception:
-            pass
+# FL Studio 2025 runs control-surface scripts in a CPython sub-interpreter that
+# forbids creating OS threads at all: a daemon thread raises
+#   RuntimeError: daemon threads are disabled in this (sub)interpreter
+# and a non-daemon thread raises
+#   SystemError: <built-in function start_new_thread> returned NULL ...
+# So the bridge CANNOT use a background server thread. Instead we use a
+# NON-BLOCKING listening socket and pump accept()/recv()/send() from OnIdle,
+# which FL already calls on the main thread several times per second. All FL
+# API access therefore also stays on the main thread (required anyway).
+
+_client_buffers = {}   # client socket -> bytearray recv buffer
 
 
-def _server_loop():
+def _open_listener():
     global _accept_socket
     try:
-        _accept_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        _accept_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        _accept_socket.bind((BRIDGE_HOST, BRIDGE_PORT))
-        _accept_socket.listen(4)
-        _log("TCP server listening on %s:%d" % (BRIDGE_HOST, BRIDGE_PORT))
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((BRIDGE_HOST, BRIDGE_PORT))
+        s.listen(8)
+        s.setblocking(False)
+        _accept_socket = s
+        _log("TCP server listening on %s:%d (threadless)" % (BRIDGE_HOST, BRIDGE_PORT))
     except Exception as e:
         _log("failed to bind bridge port: %s" % e)
         _accept_socket = None
-        return
 
-    while True:
+
+def _drop_client(conn):
+    _client_buffers.pop(conn, None)
+    _known_clients.discard(conn)
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _send(conn, obj):
+    try:
+        conn.sendall(_pack_frame(obj))
+    except Exception as e:
+        _log("send failed: %s" % e)
+        _drop_client(conn)
+
+
+def _accept_new_clients():
+    if _accept_socket is None:
+        return
+    for _ in range(8):
         try:
-            conn, addr = _accept_socket.accept()
-            conn.settimeout(60.0)
-            t = threading.Thread(target=_serve_client, args=(conn,), daemon=True)
-            t.start()
-        except Exception as e:
-            _log("accept error: %s" % e)
-            time.sleep(0.5)
+            conn, _addr = _accept_socket.accept()
+        except (BlockingIOError, InterruptedError):
+            break
+        except OSError:
+            break
+        conn.setblocking(False)
+        _client_buffers[conn] = bytearray()
+        _known_clients.add(conn)
+
+
+def _handle_request(conn, req):
+    req_id = req.get("id", 0)
+    action = req.get("action", "")
+    params = req.get("params", {}) or {}
+    try:
+        result = _execute(action, params)
+        resp = {"id": req_id, "ok": True, "result": result}
+    except Exception as e:
+        tb = traceback.format_exc(limit=3)
+        resp = {"id": req_id, "ok": False,
+                "error": "%s: %s" % (type(e).__name__, e), "traceback": tb}
+        _log("action %s error: %s" % (action, e))
+    _send(conn, resp)
+
+
+def _pump_clients(max_requests=64):
+    handled = 0
+    for conn in list(_client_buffers.keys()):
+        buf = _client_buffers.get(conn)
+        if buf is None:
+            continue
+        try:
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    _drop_client(conn)
+                    buf = None
+                    break
+                buf.extend(chunk)
+        except (BlockingIOError, InterruptedError):
+            pass
+        except (ConnectionError, OSError):
+            _drop_client(conn)
+            buf = None
+        if buf is None:
+            continue
+        while len(buf) >= HEADER.size and handled < max_requests:
+            (length,) = HEADER.unpack(bytes(buf[:HEADER.size]))
+            if length > MAX_FRAME:
+                _drop_client(conn)
+                break
+            if len(buf) < HEADER.size + length:
+                break
+            body = bytes(buf[HEADER.size:HEADER.size + length])
+            del buf[:HEADER.size + length]
+            try:
+                req = json.loads(body.decode("utf-8"))
+            except Exception as e:
+                _send(conn, {"id": 0, "ok": False, "error": "frame_error: %s" % e})
+                continue
+            _handle_request(conn, req)
+            handled += 1
+    return handled
 
 
 # ----------------------------------------------------------------------------
@@ -1784,12 +1850,9 @@ _HANDLERS = {
 # ----------------------------------------------------------------------------
 
 def OnInit():
-    global _server_thread
     _log("initializing — script dir: %s" % SCRIPT_DIR)
     _log("FL version: %s" % _safe(general.getVersion))
-    if _server_thread is None or not _server_thread.is_alive():
-        _server_thread = threading.Thread(target=_server_loop, daemon=True, name="fLMCP-TCP")
-        _server_thread.start()
+    _open_listener()   # threadless; OnIdle pumps the socket on FL's main thread
     _log("bridge ready on tcp://%s:%d" % (BRIDGE_HOST, BRIDGE_PORT))
 
 
@@ -1802,40 +1865,21 @@ def OnDeInit():
         except Exception:
             pass
         _accept_socket = None
-    # close client connections
     for c in list(_known_clients):
         try:
             c.close()
         except Exception:
             pass
     _known_clients.clear()
+    _client_buffers.clear()
 
 
 def OnIdle():
-    """Drain up to N requests per idle tick on the FL main thread."""
+    """Pump the threadless socket server on FL's main thread."""
     global _idle_tick, _last_refresh_push
     _idle_tick += 1
-    drained = 0
-    while drained < 32:
-        try:
-            client, req = _inbox.get_nowait()
-        except queue.Empty:
-            break
-        drained += 1
-        req_id = req.get("id", 0)
-        action = req.get("action", "")
-        params = req.get("params", {}) or {}
-        try:
-            result = _execute(action, params)
-            resp = {"id": req_id, "ok": True, "result": result}
-        except Exception as e:
-            tb = traceback.format_exc(limit=3)
-            resp = {"id": req_id, "ok": False, "error": "%s: %s" % (type(e).__name__, e), "traceback": tb}
-            _log("action %s error: %s" % (action, e))
-        try:
-            client.sendall(_pack_frame(resp))
-        except Exception as e:
-            _log("failed to send response: %s" % e)
+    _accept_new_clients()
+    _pump_clients()
 
     # apply any due (non-blocking) automation points
     try:
