@@ -59,6 +59,23 @@ Both transports are pumped from `OnIdle`, so on build 25.2.5 they still can't
 run — but they are correct for any build that calls `OnIdle`, and the file path
 is the only viable transport on builds that sandbox sockets.
 
+## What works vs. what's blocked on build 25.2.5 (with the MIDI-wake transport)
+
+With file-RPC + MIDI-wake (OnMidiIn pumps requests), the bridge is **functional**:
+- ✅ Reads: project / transport / channels / mixer / patterns
+- ✅ Writes: tempo, channel **step sequencer** (drums + on/off notes), mixer, etc.
+- ✅ "Ears": play a pattern + WASAPI-loopback capture + librosa analysis (external)
+- ❌ **Piano-roll / pitched melodic editing FAILS**: staging a request to the
+  *"Piano roll scripts"* folder raises `SystemError: <class '_io.FileIO'>
+  returned NULL` — the sandbox blocks that file open even though file I/O in the
+  Hardware folder (used by the RPC) works. The sandbox is **inconsistent**.
+  Consequently `pianoroll.*`, and anything that relies on the Ctrl+Alt+Y
+  pyscript chain, do not work on this build.
+- ❌ Playlist clip placement remains FL-API-limited.
+
+Net: step-sequencer beats + transport/mixer control + reads work; pitched
+melodies/chords and full arrangement do not, on this build.
+
 ## Remaining avenue (untested)
 
 The only callbacks that might still fire on this build are event-driven ones

@@ -1616,7 +1616,10 @@ def h_ui_scroll_to_channel(p):
 # ---- piano roll (staging only — real edit happens in pyscript via keystroke) ----
 
 def _stage_piano_roll_request(request):
-    PR_REQUEST.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        PR_REQUEST.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass  # FL 2025 sandbox blocks mkdir; the "Piano roll scripts" dir already exists
     existing = []
     if PR_REQUEST.exists():
         try:
