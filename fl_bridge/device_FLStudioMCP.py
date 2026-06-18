@@ -316,6 +316,73 @@ def _pump_clients(max_requests=64):
 
 
 # ----------------------------------------------------------------------------
+# File-based RPC transport (no sockets, no threads)
+#
+# FL 2025's sub-interpreter blocks sockets too, but plain file I/O works (the
+# piano-roll path already relies on it). The MCP server writes "<id>.req.json"
+# into RPC_DIR via an atomic temp+rename; OnIdle reads each request, runs it on
+# FL's main thread, and writes "<id>.resp.json" atomically. Enable on the server
+# side with FLMCP_TRANSPORT=file.
+# ----------------------------------------------------------------------------
+
+# FL 2025's sandbox allows only file open()/read()/write() — it blocks
+# os.mkdir, os.rename, os.unlink AND directory listing (glob). So we use TWO
+# FIXED files in the existing SCRIPT_DIR with NO dir/list/rename/delete ops:
+#   - the MCP server writes the latest request to rpc_request.json
+#   - we (FL) write the matching reply to rpc_response.json
+# Requests carry a strictly-increasing id; we process one whenever its id
+# changes from the last one we handled.
+RPC_REQ = Path(SCRIPT_DIR) / "rpc_request.json"
+RPC_RESP = Path(SCRIPT_DIR) / "rpc_response.json"
+_last_rpc_id = 0
+
+
+def _init_file_rpc():
+    global _last_rpc_id
+    _last_rpc_id = 0
+    try:
+        RPC_RESP.write_text("", encoding="utf-8")   # clear stale reply (FL owns this file)
+        _log("file-RPC ready: %s" % SCRIPT_DIR)
+    except Exception as e:
+        _log("file-RPC init failed (write): %s" % e)
+
+
+def _pump_file_rpc():
+    global _last_rpc_id
+    try:
+        raw = RPC_REQ.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except Exception as e:
+        _log("file-RPC read req failed: %s" % e)
+        return
+    if not raw.strip():
+        return
+    try:
+        req = json.loads(raw)
+    except Exception:
+        return  # partial write in flight; retry next tick
+    req_id = req.get("id", 0)
+    if not req_id or req_id == _last_rpc_id:
+        return
+    _last_rpc_id = req_id
+    action = req.get("action", "")
+    params = req.get("params", {}) or {}
+    try:
+        result = _execute(action, params)
+        resp = {"id": req_id, "ok": True, "result": result}
+    except Exception as e:
+        tb = traceback.format_exc(limit=3)
+        resp = {"id": req_id, "ok": False,
+                "error": "%s: %s" % (type(e).__name__, e), "traceback": tb}
+        _log("file action %s error: %s" % (action, e))
+    try:
+        RPC_RESP.write_text(json.dumps(resp, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        _log("file-RPC write resp failed: %s" % e)
+
+
+# ----------------------------------------------------------------------------
 # Handlers — executed on FL's main thread (from OnIdle)
 # ----------------------------------------------------------------------------
 
@@ -1852,8 +1919,11 @@ _HANDLERS = {
 def OnInit():
     _log("initializing — script dir: %s" % SCRIPT_DIR)
     _log("FL version: %s" % _safe(general.getVersion))
-    _open_listener()   # threadless; OnIdle pumps the socket on FL's main thread
-    _log("bridge ready on tcp://%s:%d" % (BRIDGE_HOST, BRIDGE_PORT))
+    _open_listener()   # threadless socket (FL builds that allow sockets)
+    _init_file_rpc()   # file transport (FL builds that block sockets)
+    _log("bridge ready (tcp://%s:%d + file-RPC)" % (BRIDGE_HOST, BRIDGE_PORT))
+    _log("NOTE: both transports require OnIdle; if OnIdle never fires on this "
+         "FL build, neither will work (see docs/FL2025_SANDBOX.md).")
 
 
 def OnDeInit():
@@ -1880,6 +1950,7 @@ def OnIdle():
     _idle_tick += 1
     _accept_new_clients()
     _pump_clients()
+    _pump_file_rpc()
 
     # apply any due (non-blocking) automation points
     try:
