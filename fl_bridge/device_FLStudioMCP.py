@@ -1975,11 +1975,23 @@ def OnIdle():
 
 
 def OnMidiIn(event):
-    # We don't need MIDI for the primary channel; just ignore.
+    # MIDI input callbacks are driven by FL's MIDI engine, NOT the OnIdle loop
+    # (which never fires on FL 2025 build 25.2.5). So we pump the file-RPC from
+    # here: the MCP server sends a MIDI byte to the loopMIDI port to "wake" us
+    # after writing a request.
+    _log("OnMidiIn fired")
+    try:
+        _pump_file_rpc()
+    except Exception as e:
+        _log("pump from OnMidiIn failed: %s" % e)
     event.handled = False
 
 
 def OnMidiMsg(event):
+    try:
+        _pump_file_rpc()
+    except Exception as e:
+        _log("pump from OnMidiMsg failed: %s" % e)
     event.handled = False
 
 

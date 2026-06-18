@@ -121,6 +121,29 @@ class FileBridgeClient:
         self._ids = itertools.count(int(time.time() * 1000))
         self._req = self.rpc_dir / "rpc_request.json"
         self._resp = self.rpc_dir / "rpc_response.json"
+        self._midi = None  # lazy MIDI-out used to "wake" FL
+        self._midi_hint = os.environ.get("FLMCP_MIDI_PORT", "loopMIDI")
+
+    def _wake(self) -> None:
+        """FL 2025 never calls OnIdle, but DOES fire OnMidiIn on incoming MIDI;
+        the FL script pumps file-RPC from there. Nudge it with a tiny note."""
+        try:
+            if self._midi is None:
+                import rtmidi
+                mo = rtmidi.MidiOut()
+                ports = mo.get_ports()
+                idx = next((i for i, p in enumerate(ports)
+                            if self._midi_hint.lower() in p.lower()), None)
+                if idx is None:
+                    self._midi = False
+                    return
+                mo.open_port(idx)
+                self._midi = mo
+            if self._midi:
+                self._midi.send_message([0x90, 60, 1])   # note on (vel 1)
+                self._midi.send_message([0x80, 60, 0])    # note off
+        except Exception:
+            self._midi = False
 
     def call(self, action: str, **params: Any) -> Any:
         req_id = next(self._ids)
@@ -132,6 +155,7 @@ class FileBridgeClient:
                 os.replace(tmp, self._req)   # atomic on the server side
             except OSError as e:
                 raise RPCError(action=action, message=f"file-RPC write failed: {e}")
+            self._wake()
             deadline = time.monotonic() + self.timeout
             while True:
                 try:
@@ -148,7 +172,8 @@ class FileBridgeClient:
                 if time.monotonic() > deadline:
                     raise RPCError(action=action,
                                    message="bridge unavailable (file-RPC timeout; is FL open with 'fLMCP Bridge' enabled?)")
-                time.sleep(0.02)
+                self._wake()          # keep nudging in case a note was missed
+                time.sleep(0.05)
 
     def ping(self) -> dict:
         return self.call("meta.ping")
